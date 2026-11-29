@@ -132,4 +132,6 @@ jobs:
           # The avx2 build leaves out similarity's AVX-512 kernels.
           FEATURES=""
           if [ "${{ matrix.build }}" = "avx2" ]; then FEATURES="--no-default-features"; fi
-          cargo run --release $FEATURES | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo run --release $FEATURES --bin gemm-compare | tee -a "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          cargo run --release $FEATURES --bin short | tee -a "$GITHUB_STEP_SUMMARY"

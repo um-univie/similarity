@@ -20,6 +20,16 @@ All notable changes to this project are documented here. The format follows
   the CPU), so only `k` hits per query are copied back. 1.6–16× the CPU
   `batch::top_k_many` on an M1 Max for libraries of 100k–1M vectors.
 
+### Changed
+- Per-pair SIMD functions are much faster on short vectors. Lengths that
+  are not a multiple of the register width no longer copy the last
+  elements through a stack buffer (a vector load right after scalar stores
+  stalled for ~25 ns per call): longer slices reload their last full
+  register and mask the overlap, shorter ones run a scalar loop, and
+  element-wise updates finish their tail with scalar operations. Short
+  inputs also use fewer accumulators. On Apple M1, `dot_product_simd` and
+  `cosine_similarity_simd` at d = 7 drop from ~29 ns to ~5–7 ns per call.
+
 ## [0.3.1] - 2026-11-27
 
 ### Added
