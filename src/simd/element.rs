@@ -4,6 +4,9 @@
 use core::fmt::Debug;
 use pulp::Simd;
 
+/// Largest lane count of any supported instruction set (AVX-512 `f32`).
+pub(crate) const MAX_LANES: usize = 16;
+
 mod sealed {
     pub trait Sealed {}
     impl Sealed for f32 {}
@@ -62,6 +65,44 @@ pub trait SimdFloat:
     /// Square root per lane (hardware instruction).
     fn v_sqrt<S: Simd>(s: S, a: Self::V<S>) -> Self::V<S>;
 
+    /// `[0, 1, 2, …]` with as many entries as the widest register has lanes.
+    fn iota() -> &'static [Self; MAX_LANES];
+
+    /// `[0, 1, 2, …]` as a register.
+    #[inline(always)]
+    fn v_iota<S: Simd>() -> Self::V<S> {
+        Self::as_simd::<S>(&Self::iota()[..Self::lanes::<S>()]).0[0]
+    }
+
+    /// Lanes `0..x.len()` from `x` (at most one register), the rest `pad`.
+    ///
+    /// The register is built with one select per element instead of
+    /// copying `x` to a stack buffer and loading that: a vector load from
+    /// freshly written scalar stores cannot use store forwarding and
+    /// stalls for ~25 ns, which dominated the cost on short vectors.
+    #[inline(always)]
+    fn v_load_short<S: Simd>(s: S, x: &[Self], pad: Self) -> Self::V<S> {
+        let iota = Self::v_iota::<S>();
+        let mut v = Self::v_splat(s, pad);
+        for (i, &e) in x.iter().enumerate().take(Self::lanes::<S>()) {
+            let here = Self::v_eq(s, iota, Self::v_splat(s, Self::from_f64_(i as f64)));
+            v = Self::v_select(s, here, Self::v_splat(s, e), v);
+        }
+        v
+    }
+
+    /// The last register of `x` (which must hold at least one register),
+    /// with all but the last `keep` lanes replaced by `pad`. One unaligned
+    /// load plus a select, for the tail of a slice longer than a register.
+    #[inline(always)]
+    fn v_load_last<S: Simd>(s: S, x: &[Self], keep: usize, pad: Self) -> Self::V<S> {
+        let lanes = Self::lanes::<S>();
+        let w = Self::as_simd::<S>(&x[x.len() - lanes..]).0[0];
+        let cut = Self::v_splat(s, Self::from_f64_((lanes - keep) as f64 - 0.5));
+        let keep = Self::v_gt(s, Self::v_iota::<S>(), cut);
+        Self::v_select(s, keep, w, Self::v_splat(s, pad))
+    }
+
     fn v_reduce_sum<S: Simd>(s: S, a: Self::V<S>) -> Self;
     fn v_reduce_min<S: Simd>(s: S, a: Self::V<S>) -> Self;
     fn v_reduce_max<S: Simd>(s: S, a: Self::V<S>) -> Self;
@@ -94,13 +135,27 @@ macro_rules! impl_simd_float {
             fn as_mut_simd<S: Simd>(x: &mut [Self]) -> (&mut [Self::V<S>], &mut [Self]) {
                 S::$as_mut_simd(x)
             }
+            // pulp's partial loads and stores are slow on some instruction
+            // sets; see `v_load_short`. A wide store to a stack buffer
+            // followed by narrow reads forwards fine.
             #[inline(always)]
             fn v_partial_load<S: Simd>(s: S, x: &[Self]) -> Self::V<S> {
-                s.$pload(x)
+                let _ = <S as Simd>::$pload;
+                Self::v_load_short(s, x, 0.0)
             }
             #[inline(always)]
-            fn v_partial_store<S: Simd>(s: S, x: &mut [Self], v: Self::V<S>) {
-                s.$pstore(x, v)
+            fn v_partial_store<S: Simd>(_s: S, x: &mut [Self], v: Self::V<S>) {
+                let _ = <S as Simd>::$pstore;
+                let mut buf = [0.0 as $t; MAX_LANES];
+                S::$as_mut_simd(&mut buf[..S::$lanes]).0[0] = v;
+                let n = x.len().min(S::$lanes);
+                x[..n].copy_from_slice(&buf[..n]);
+            }
+            #[inline(always)]
+            fn iota() -> &'static [Self; MAX_LANES] {
+                static IOTA: [$t; MAX_LANES] =
+                    [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
+                &IOTA
             }
             #[inline(always)]
             fn v_splat<S: Simd>(s: S, v: Self) -> Self::V<S> {
