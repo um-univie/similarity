@@ -53,6 +53,22 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - run: cargo bench --no-run --all-features
 
+  gpu:
+    # No GPU on the runners: the GPU tests run on lavapipe, Mesa's software
+    # Vulkan driver (correctness only).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - run: cargo run --example gpu_info --features gpu
+      # One test at a time: lavapipe occasionally segfaulted with several
+      # devices created in parallel.
+      - run: cargo test --features gpu --lib -- gpu::tests --test-threads=1
+        env:
+          SIMILARITY_GPU_REQUIRED: 1
+
   python:
     name: python (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -112,6 +128,8 @@ jobs:
             echo "> **Note:** no AVX-512 on this runner; the numbers below are AVX2." >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Benchmark
+        # `shell: bash` adds pipefail, so a failing run is not hidden by tee.
+        shell: bash
         run: |
           # The avx2 build leaves out similarity's AVX-512 kernels.
           FEATURES=""

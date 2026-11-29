@@ -23,6 +23,8 @@ num-traits = "0.2.19"
 rustfft = { version = "6.4.0", optional = true }
 pulp = "0.22"
 bytemuck = "1"
+wgpu = { version = "30", optional = true }
+pollster = { version = "1", optional = true }
 
 [dev-dependencies]
 criterion = "0.6.0"
@@ -40,9 +42,16 @@ avx512 = ["pulp/x86-v4"]
 # matrices on macOS. Accelerate runs on several threads, so it is used only
 # together with `parallel`. Has no effect on other platforms.
 accelerate = []
+# GPU batch metrics through wgpu (WebGPU): Vulkan, Metal, DX12 and OpenGL
+# backends, chosen at runtime. f32 only.
+gpu = ["dep:wgpu", "dep:pollster", "bytemuck/derive"]
 
 [package.metadata.docs.rs]
 all-features = true
+
+[[example]]
+name = "gpu_info"
+required-features = ["gpu"]
 
 [[example]]
 name = "trait_demo"

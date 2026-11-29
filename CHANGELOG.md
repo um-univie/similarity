@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `gpu` feature: `similarity::gpu::Gpu` computes `cdist` and `pdist`
+  (dot, cosine, cosine distance, Euclidean, squared Euclidean, f32) on the
+  GPU through wgpu (Metal, Vulkan, DX12, OpenGL). Matrices are uploaded once
+  (`Gpu::upload`) and stay on the GPU. The kernel is generated WGSL with
+  register-blocked tiles; results are copied back in double-buffered
+  chunks. On an M1 Max: up to 5.3 TFLOP/s effective for `pdist` (dot) and
+  3 TFLOP/s for Euclidean, 1.5–2× Accelerate and 6× the CPU Euclidean
+  kernel for vectors of 768+ dimensions.
+- `Gpu::top_k_many` / `Gpu::top_k`: nearest neighbours with the scores
+  reduced on the GPU (radix select per query, ties to the lower index like
+  the CPU), so only `k` hits per query are copied back. 1.6–16× the CPU
+  `batch::top_k_many` on an M1 Max for libraries of 100k–1M vectors.
+
 ### Changed
 - Per-pair SIMD functions are much faster on short vectors. Lengths that
   are not a multiple of the register width no longer copy the last

@@ -15,6 +15,8 @@ pub mod set_metrics;
 pub mod flash_entropy;
 pub mod library_search;
 pub mod sparse;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 #[cfg(all(feature = "accelerate", feature = "parallel", target_os = "macos"))]
 mod accelerate;
 
