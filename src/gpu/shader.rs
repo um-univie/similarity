@@ -42,16 +42,7 @@ impl Tiles {
 
     /// Tile shape from `SIMILARITY_GPU_TILES=bm,bn,bk,tm,tn` (for tuning).
     pub(crate) fn from_env() -> Option<Tiles> {
-        let v: Vec<u32> = std::env::var("SIMILARITY_GPU_TILES")
-            .ok()?
-            .split(',')
-            .filter_map(|x| x.parse().ok())
-            .collect();
-        let &[bm, bn, bk, tm, tn] = v.as_slice() else {
-            return None;
-        };
-        let t = Tiles { bm, bn, bk, tm, tn };
-        t.is_valid().then_some(t)
+        Tiles::parse(&std::env::var("SIMILARITY_GPU_TILES").ok()?)
     }
 
     /// The invariants the kernel (which runs without bounds checks) and the
@@ -69,16 +60,41 @@ impl Tiles {
             && tn >= 4
             && bm > tm
             && bn > tn
-            && bm <= 256
-            && bn <= 256
+            && bm <= ROW_PAD
+            && bn <= ROW_PAD
+            && bk <= DEPTH_PAD
             && (bm / tm) * (bn / tn) <= 256
     }
 
-    /// Rows (and columns) uploaded matrices are padded to.
-    pub(crate) fn row_pad(self) -> u32 {
-        self.bm.max(self.bn)
+    /// Parses `bm,bn,bk,tm,tn`.
+    pub(crate) fn parse(s: &str) -> Option<Tiles> {
+        let v: Vec<u32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        let &[bm, bn, bk, tm, tn] = v.as_slice() else {
+            return None;
+        };
+        let t = Tiles { bm, bn, bk, tm, tn };
+        t.is_valid().then_some(t)
+    }
+
+    /// Workgroup memory the kernel needs, in bytes.
+    pub(crate) fn shared_bytes(self) -> u32 {
+        4 * self.bk * (self.bm + self.bn)
+    }
+
+    /// Threads per workgroup.
+    pub(crate) fn threads(self) -> u32 {
+        (self.bm / self.tm) * (self.bn / self.tn)
     }
 }
+
+/// Rows of uploaded matrices are padded to a multiple of this (the largest
+/// allowed tile height or width); chunks of output rows start at multiples
+/// of it.
+pub(crate) const ROW_PAD: u32 = 256;
+
+/// The depth of uploaded matrices is padded to a multiple of this (the
+/// largest allowed `bk`, and a multiple of [`COOP_BK`]).
+pub(crate) const DEPTH_PAD: u32 = 32;
 
 /// Inner-loop operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -427,5 +443,154 @@ fn main(
     if (tid == 0u) {{ CNT[row] = hits; }}
 }}
 "#
+    )
+}
+
+/// Output tile of [`all_pairs_coop`] (rows = columns).
+pub(crate) const COOP_TILE: u32 = 64;
+
+/// Depth of one staged slice in [`all_pairs_coop`] (a multiple of 8; the
+/// depth of uploaded matrices is padded to it).
+pub(crate) const COOP_BK: u32 = 32;
+
+/// The all-pairs kernel for dot products on cooperative-matrix hardware
+/// (Apple `simdgroup_matrix`; wgpu's experimental cooperative matrices,
+/// 8 × 8 f32). A workgroup of 4 subgroups (32 lanes each) computes a
+/// 64 × 64 tile. Per step, all 128 threads copy a `BK`-deep slice of the
+/// 64 rows of A and of B into workgroup memory (coalesced vec4 loads, rows
+/// padded by 4 floats against bank conflicts); each subgroup then computes
+/// its 32 × 32 quarter as 4 × 4 matrices of 8 × 8 accumulators from 8 × 8
+/// blocks of the staged slices. Accumulators go through workgroup memory to
+/// the same epilogue as [`all_pairs`] (bounds, cosine scaling, layout).
+pub(crate) fn all_pairs_coop(epi: Epilogue, layout: Layout) -> String {
+    let t = COOP_TILE;
+    let bk = COOP_BK;
+    let lds = bk + 4;
+    let value = match epi {
+        Epilogue::Identity => "v",
+        Epilogue::Cosine => "v * NA[row] * NB[col]",
+        Epilogue::CosineDistance => "1.0 - v * NA[row] * NB[col]",
+        Epilogue::Sqrt => "sqrt(v)",
+    };
+    let (skip, store) = match layout {
+        Layout::Full => ("", "OUT[(row - P.row0) * P.n + col] = value;"),
+        Layout::Condensed => (
+            "if (tile_j + TILE <= tile_i + 1u) { return; }",
+            "if (col > row) { let r = row - P.row0; \
+             OUT[r * P.n - (r * (2u * P.row0 + r + 1u)) / 2u + (col - row - 1u)] = value; }",
+        ),
+    };
+    let mut decl = String::new();
+    let mut body = String::new();
+    let mut save = String::new();
+    for kk in (0..bk).step_by(8) {
+        body += "        {\n";
+        for i in 0..4 {
+            body += &format!(
+                "            let a{i} = coopLoadT<coop_mat8x8<f32, A>>(&SM[(si + {}u) * LDS + {kk}u], LDS);\n",
+                8 * i
+            );
+        }
+        for j in 0..4 {
+            body += &format!(
+                "            let b{j} = coopLoad<coop_mat8x8<f32, B>>(&SM[SB + (sj + {}u) * LDS + {kk}u], LDS);\n",
+                8 * j
+            );
+        }
+        for i in 0..4 {
+            for j in 0..4 {
+                body += &format!("            c{i}{j} = coopMultiplyAdd(a{i}, b{j}, c{i}{j});\n");
+            }
+        }
+        body += "        }\n";
+    }
+    for i in 0..4 {
+        for j in 0..4 {
+            decl += &format!("    var c{i}{j} = coop_mat8x8<f32, C>();\n");
+            save += &format!(
+                "    coopStoreT(c{i}{j}, &SM[(si + {}u) * TILE + sj + {}u], TILE);\n",
+                8 * i,
+                8 * j
+            );
+        }
+    }
+    // Staging: TILE rows × BK/4 vec4s per operand, spread over 128 threads.
+    let per = t * (bk / 4) / 128;
+    let mut stage = String::new();
+    for p in 0..per {
+        stage += &format!(
+            "        {{ let l = tid + {}u; let r = l / {kq}u; let q = l % {kq}u; \
+             let va = A4[(tile_i + r) * P.kv4 + k4 + q]; let vb = B4[(tile_j + r) * P.kv4 + k4 + q]; \
+             let oa = r * LDS + q * 4u; \
+             SM[oa] = va.x; SM[oa + 1u] = va.y; SM[oa + 2u] = va.z; SM[oa + 3u] = va.w; \
+             SM[SB + oa] = vb.x; SM[SB + oa + 1u] = vb.y; SM[SB + oa + 2u] = vb.z; SM[SB + oa + 3u] = vb.w; }}\n",
+            p * 128,
+            kq = bk / 4
+        );
+    }
+    format!(
+        r#"
+enable wgpu_cooperative_matrix;
+
+struct Params {{
+    m: u32,
+    n: u32,
+    kv4: u32,
+    row0: u32,
+    rows: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}};
+
+@group(0) @binding(0) var<storage, read> A4: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> B4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> NA: array<f32>;
+@group(0) @binding(3) var<storage, read> NB: array<f32>;
+@group(0) @binding(4) var<storage, read_write> OUT: array<f32>;
+@group(0) @binding(5) var<uniform> P: Params;
+
+const TILE: u32 = {t}u;
+const LDS: u32 = {lds}u;
+// Staged A at 0 and B at SB; after the main loop the same memory holds
+// the 64 × 64 accumulators for the epilogue.
+const SB: u32 = {sz}u;
+var<workgroup> SM: array<f32, {total}>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {{
+    let tile_i = P.row0 + wg.y * TILE;
+    let tile_j = wg.x * TILE;
+    {skip}
+    let sg = tid / 32u;
+    let si = (sg / 2u) * 32u;
+    let sj = (sg % 2u) * 32u;
+{decl}
+    for (var k4 = 0u; k4 < P.kv4; k4 += {kq}u) {{
+{stage}
+        workgroupBarrier();
+{body}
+        workgroupBarrier();
+    }}
+{save}
+    workgroupBarrier();
+    let row_end = min(P.row0 + P.rows, P.m);
+    for (var e = tid; e < TILE * TILE; e += 128u) {{
+        let row = tile_i + e / TILE;
+        let col = tile_j + e % TILE;
+        if (row < row_end && col < P.n) {{
+            let v = SM[e];
+            let value = {value};
+            {store}
+        }}
+    }}
+}}
+"#,
+        sz = t * lds,
+        total = (2 * t * lds).max(t * t),
+        kq = bk / 4,
     )
 }

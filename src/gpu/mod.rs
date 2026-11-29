@@ -38,9 +38,13 @@
 //! results back is often the bottleneck for short vectors on discrete GPUs;
 //! a full `n × n` matrix is `4n²` bytes.
 //!
-//! For tuning, `SIMILARITY_GPU_TILES=bm,bn,bk,tm,tn` overrides the kernel's
-//! tile shape (powers of two) and `SIMILARITY_GPU_DUMP=<dir>` writes the
-//! generated WGSL there.
+//! Dot products and cosine use cooperative matrices (Apple
+//! `simdgroup_matrix`) where wgpu supports them, an experimental wgpu
+//! feature (`SIMILARITY_GPU_COOP=0` turns it off). Everything else runs a
+//! register-blocked kernel whose tile shape [`Gpu::autotune`] picks per GPU
+//! and caches on disk (`SIMILARITY_GPU_AUTOTUNE=1` tunes on first use).
+//! `SIMILARITY_GPU_TILES=bm,bn,bk,tm,tn` forces a tile shape and
+//! `SIMILARITY_GPU_DUMP=<dir>` writes the generated WGSL there.
 
 mod shader;
 
@@ -97,6 +101,10 @@ struct Kernel {
     op: Op,
     epi: Epilogue,
     layout: Layout,
+    /// Cooperative-matrix variant (dot products on supporting hardware).
+    coop: bool,
+    /// Tile shape of the plain kernel.
+    tiles: Tiles,
 }
 
 struct Inner {
@@ -104,7 +112,10 @@ struct Inner {
     queue: wgpu::Queue,
     info: wgpu::AdapterInfo,
     limits: wgpu::Limits,
-    tiles: Tiles,
+    /// Tile shape of the plain kernel (changed by [`Gpu::autotune`]).
+    tiles: std::sync::RwLock<Tiles>,
+    /// Cooperative matrices are enabled (dot products use them).
+    coop: bool,
     bind_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: Mutex<HashMap<Kernel, wgpu::ComputePipeline>>,
@@ -209,10 +220,27 @@ impl Gpu {
             .await
             .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
         let limits = adapter.limits();
+        // Cooperative matrices (Apple simdgroup_matrix) are an experimental
+        // wgpu feature; SIMILARITY_GPU_COOP=0 turns them off.
+        let coop_feature = wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
+        let coop = adapter.features().contains(coop_feature)
+            && std::env::var("SIMILARITY_GPU_COOP").map_or(true, |v| v != "0");
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("similarity"),
                 required_limits: limits.clone(),
+                required_features: if coop {
+                    coop_feature
+                } else {
+                    wgpu::Features::empty()
+                },
+                // SAFETY: only requested for the cooperative-matrix kernel,
+                // whose results are checked against the CPU in the tests.
+                experimental_features: if coop {
+                    unsafe { wgpu::ExperimentalFeatures::enabled() }
+                } else {
+                    wgpu::ExperimentalFeatures::disabled()
+                },
                 ..Default::default()
             })
             .await
@@ -278,13 +306,14 @@ impl Gpu {
                 bind_group_layouts: &[Some(&select_layout)],
                 ..Default::default()
             });
-        Ok(Gpu {
+        let gpu = Gpu {
             inner: Arc::new(Inner {
                 device,
                 queue,
                 info: adapter.get_info(),
                 limits,
-                tiles: Tiles::from_env().unwrap_or(Tiles::DEFAULT),
+                tiles: std::sync::RwLock::new(Tiles::DEFAULT),
+                coop,
                 bind_layout,
                 pipeline_layout,
                 pipelines: Mutex::new(HashMap::new()),
@@ -293,7 +322,16 @@ impl Gpu {
                 select_pipeline_layout,
                 select_pipelines: Mutex::new(HashMap::new()),
             }),
-        })
+        };
+        // Tile shape: SIMILARITY_GPU_TILES, else the tuning cache, else the
+        // default; SIMILARITY_GPU_AUTOTUNE=1 tunes now.
+        let chosen = Tiles::from_env().or_else(|| tuning_cache::load(&gpu.tuning_key()));
+        if let Some(t) = chosen.filter(|&t| gpu.fits(t)) {
+            *gpu.inner.tiles.write().unwrap_or_else(|e| e.into_inner()) = t;
+        } else if std::env::var_os("SIMILARITY_GPU_AUTOTUNE").is_some_and(|v| v != "0") {
+            gpu.autotune()?;
+        }
+        Ok(gpu)
     }
 
     /// Adapter name and backend, e.g. `"Apple M1 Max (Metal)"`.
@@ -315,9 +353,12 @@ impl Gpu {
                 .into());
             }
         }
-        let t = self.inner.tiles;
-        let kp = d.div_ceil(t.bk as usize).max(1) * t.bk as usize;
-        let np = n.div_ceil(t.row_pad() as usize).max(1) * t.row_pad() as usize;
+        // Padding that suits every valid tile shape, so matrices stay
+        // usable when the tiles change (see `Tiles::is_valid`).
+        let kpad = shader::DEPTH_PAD as usize;
+        let kp = d.div_ceil(kpad).max(1) * kpad;
+        let rpad = shader::ROW_PAD as usize;
+        let np = n.div_ceil(rpad).max(1) * rpad;
         let bytes = (np * kp * 4) as u64;
         if bytes > self.max_binding() || u32::try_from(np * kp / 4).is_err() {
             return Err(GpuError::TooLarge(
@@ -361,6 +402,121 @@ impl Gpu {
             .min(self.inner.limits.max_buffer_size)
     }
 
+    fn tiles(&self) -> Tiles {
+        *self.inner.tiles.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether this device can run a tile shape (workgroup size and memory).
+    fn fits(&self, t: Tiles) -> bool {
+        let l = &self.inner.limits;
+        t.is_valid()
+            && t.threads() <= l.max_compute_invocations_per_workgroup
+            && t.bn / t.tn <= l.max_compute_workgroup_size_x
+            && t.bm / t.tm <= l.max_compute_workgroup_size_y
+            && t.shared_bytes() <= l.max_compute_workgroup_storage_size
+    }
+
+    /// Key of this adapter and driver in the tuning cache.
+    fn tuning_key(&self) -> String {
+        let i = &self.inner.info;
+        format!(
+            "{}|{:?}|{}|{}|{}",
+            i.name,
+            i.backend,
+            i.driver,
+            i.driver_info,
+            env!("CARGO_PKG_VERSION")
+        )
+    }
+
+    /// Times candidate tile shapes of the plain kernel on this GPU, keeps
+    /// the fastest and stores it in the tuning cache, so later
+    /// [`Gpu::new`] calls on this machine use it. Takes a few seconds.
+    ///
+    /// The plain kernel computes Euclidean distances everywhere and dot
+    /// products on GPUs without cooperative matrices. Returns a
+    /// description of the chosen shape.
+    pub fn autotune(&self) -> Result<String, GpuError> {
+        let d = 512;
+        let gen = |rows: usize, seed: usize| -> Vec<Vec<f32>> {
+            (0..rows)
+                .map(|r| {
+                    (0..d)
+                        .map(|k| (((r * d + k + seed) * 2654435761) % 1000) as f32 / 1000.0 - 0.5)
+                        .collect()
+                })
+                .collect()
+        };
+        let (a, b) = (self.upload(&gen(1024, 1))?, self.upload(&gen(4096, 2))?);
+        let ops: &[(Op, Epilogue)] = if self.inner.coop {
+            &[(Op::SqDiff, Epilogue::Identity)]
+        } else {
+            &[
+                (Op::Dot, Epilogue::Identity),
+                (Op::SqDiff, Epilogue::Identity),
+            ]
+        };
+        let mut best: Option<(f64, Tiles)> = None;
+        for t in TUNING_CANDIDATES.iter().copied().filter(|&t| self.fits(t)) {
+            // Geometric mean over the operations the plain kernel serves.
+            let mut score = 1.0;
+            for &(op, epi) in ops {
+                let k = Kernel {
+                    op,
+                    epi,
+                    layout: Layout::Full,
+                    coop: false,
+                    tiles: t,
+                };
+                score *= self.measure(k, &a, &b, 1)?;
+            }
+            let score = score.powf(1.0 / ops.len() as f64);
+            if best.is_none_or(|(s, _)| score > s) {
+                best = Some((score, t));
+            }
+        }
+        let (score, t) = best.ok_or(GpuError::TooLarge("no tile shape fits this GPU"))?;
+        *self.inner.tiles.write().unwrap_or_else(|e| e.into_inner()) = t;
+        tuning_cache::store(&self.tuning_key(), t);
+        Ok(format!(
+            "{}x{} tiles, depth {}, {}x{} per thread: {score:.0} GFLOP/s",
+            t.bm, t.bn, t.bk, t.tm, t.tn
+        ))
+    }
+
+    fn kernel(&self, op: Op, epi: Epilogue, layout: Layout) -> Kernel {
+        Kernel {
+            op,
+            epi,
+            layout,
+            coop: self.inner.coop && op == Op::Dot,
+            tiles: self.tiles(),
+        }
+    }
+
+    /// Workgroups for `rows × n` outputs.
+    fn grid(&self, k: Kernel, n: usize, rows: usize) -> (u32, u32) {
+        let (bm, bn) = if k.coop {
+            (shader::COOP_TILE as usize, shader::COOP_TILE as usize)
+        } else {
+            (k.tiles.bm as usize, k.tiles.bn as usize)
+        };
+        (n.div_ceil(bn) as u32, rows.div_ceil(bm) as u32)
+    }
+
+    /// Chunks start at multiples of this many rows (a multiple of every
+    /// kernel's tile height).
+    fn granule(&self) -> usize {
+        shader::ROW_PAD as usize
+    }
+
+    /// Whether dot products use cooperative matrices (Apple
+    /// `simdgroup_matrix`), wgpu's experimental feature.
+    #[doc(hidden)]
+    pub fn uses_cooperative_matrices(&self) -> bool {
+        self.inner.coop
+    }
+
     fn pipeline(&self, k: Kernel) -> wgpu::ComputePipeline {
         let mut cache = self
             .inner
@@ -371,7 +527,11 @@ impl Gpu {
             .entry(k)
             .or_insert_with(|| {
                 let device = &self.inner.device;
-                let src = shader::all_pairs(self.inner.tiles, k.op, k.epi, k.layout);
+                let src = if k.coop {
+                    shader::all_pairs_coop(k.epi, k.layout)
+                } else {
+                    shader::all_pairs(k.tiles, k.op, k.epi, k.layout)
+                };
                 if let Ok(dir) = std::env::var("SIMILARITY_GPU_DUMP") {
                     let _ = std::fs::write(
                         format!("{dir}/{:?}_{:?}_{:?}.wgsl", k.op, k.epi, k.layout),
@@ -457,16 +617,7 @@ impl Gpu {
             );
         }
         let (op, epi) = kernel_for(metric)?;
-        self.run(
-            a,
-            b,
-            Kernel {
-                op,
-                epi,
-                layout: Layout::Full,
-            },
-            out,
-        )
+        self.run(a, b, self.kernel(op, epi, Layout::Full), out)
     }
 
     /// Condensed pairwise matrix of the rows of `a` (strict upper triangle,
@@ -491,16 +642,7 @@ impl Gpu {
             return Err(BatchError::InvalidArgument("output length must be n(n-1)/2").into());
         }
         let (op, epi) = kernel_for(metric)?;
-        self.run(
-            a,
-            a,
-            Kernel {
-                op,
-                epi,
-                layout: Layout::Condensed,
-            },
-            out,
-        )
+        self.run(a, a, self.kernel(op, epi, Layout::Condensed), out)
     }
 
     /// The `k` rows of `library` closest to each row of `queries`, best
@@ -537,8 +679,7 @@ impl Gpu {
         }
         let inner = &*self.inner;
         let device = &inner.device;
-        let t = inner.tiles;
-        let bm = t.bm as usize;
+        let bm = self.granule();
         let max_elems = (self.max_binding().min(CHUNK_BYTES) / 4) as usize;
         // Whole tiles, about CHUNK_BYTES of scores, and at most 65535 rows
         // (one selection workgroup per row).
@@ -550,11 +691,8 @@ impl Gpu {
                 "one tile row of scores exceeds the buffer limit",
             ));
         }
-        let scores_pipeline = self.pipeline(Kernel {
-            op,
-            epi,
-            layout: Layout::Full,
-        });
+        let kernel = self.kernel(op, epi, Layout::Full);
+        let scores_pipeline = self.pipeline(kernel);
         let select_pipeline = self.select_pipeline(metric.is_similarity());
         let slots = self.take_slots((rows * n * 4) as u64);
         let slot = &slots[0];
@@ -662,11 +800,8 @@ impl Gpu {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
                 pass.set_pipeline(&scores_pipeline);
                 pass.set_bind_group(0, &scores_bind, &[]);
-                pass.dispatch_workgroups(
-                    n.div_ceil(t.bn as usize) as u32,
-                    nr.div_ceil(bm) as u32,
-                    1,
-                );
+                let (gx, gy) = self.grid(kernel, n, nr);
+                pass.dispatch_workgroups(gx, gy, 1);
                 pass.set_pipeline(&select_pipeline);
                 pass.set_bind_group(0, &select_bind, &[]);
                 pass.dispatch_workgroups(nr as u32, 1, 1);
@@ -743,6 +878,121 @@ impl Gpu {
             .clone()
     }
 
+    /// Throughput of the all-pairs kernel alone in GFLOP/s (2·rows·n·d per
+    /// dispatch), without copying results back: one chunk of up to 2048
+    /// rows of `a` against all of `b`, dispatched `reps` times in one
+    /// submission. For benchmarking and tuning.
+    #[doc(hidden)]
+    pub fn kernel_gflops(
+        &self,
+        a: &GpuMatrix,
+        b: &GpuMatrix,
+        metric: Metric,
+        reps: u32,
+    ) -> Result<f64, GpuError> {
+        self.check_pair(a, b)?;
+        let (op, epi) = kernel_for(metric)?;
+        self.measure(self.kernel(op, epi, Layout::Full), a, b, reps)
+    }
+
+    fn measure(
+        &self,
+        kernel: Kernel,
+        a: &GpuMatrix,
+        b: &GpuMatrix,
+        reps: u32,
+    ) -> Result<f64, GpuError> {
+        let inner = &*self.inner;
+        let device = &inner.device;
+        let n = b.rows;
+        let rows = a.rows.clamp(1, 2048);
+        let pipeline = self.pipeline(kernel);
+        let slots = self.take_slots((rows * n * 4) as u64);
+        let slot = &slots[0];
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("all_pairs"),
+            layout: &inner.bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: a.data.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: b.data.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: a.inv_norms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: b.inv_norms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: slot.out.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: slot.params.as_entire_binding(),
+                },
+            ],
+        });
+        let params = Params {
+            m: a.rows as u32,
+            n: n as u32,
+            kv4: a.kv4,
+            row0: 0,
+            rows: rows as u32,
+            _pad: [0; 3],
+        };
+        inner
+            .queue
+            .write_buffer(&slot.params, 0, bytemuck::bytes_of(&params));
+        let run = |reps: u32| -> Result<f64, GpuError> {
+            let start = std::time::Instant::now();
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("bench"),
+            });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                let (gx, gy) = self.grid(kernel, n, rows);
+                for _ in 0..reps {
+                    pass.dispatch_workgroups(gx, gy, 1);
+                }
+            }
+            let index = inner.queue.submit(Some(enc.finish()));
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(index),
+                    timeout: None,
+                })
+                .map_err(|e| GpuError::Readback(e.to_string()))?;
+            Ok(start.elapsed().as_secs_f64())
+        };
+        // Short bursts of about 30 ms, best of 7: long sustained runs on
+        // Apple GPUs measured up to 2x below what real calls achieve.
+        let mut reps = reps.max(1);
+        let result = (|| -> Result<(f64, u32), GpuError> {
+            run(reps)?;
+            let secs = run(reps)?;
+            reps = ((reps as f64) * 0.03 / secs.max(1e-5))
+                .ceil()
+                .clamp(1.0, (1 << 16) as f64) as u32;
+            let mut best = f64::INFINITY;
+            for _ in 0..7 {
+                best = best.min(run(reps)?);
+            }
+            Ok((best, reps))
+        })();
+        *inner.slots.lock().unwrap_or_else(|e| e.into_inner()) = Some(slots);
+        let (secs, reps) = result?;
+        Ok(2.0 * (rows * n * a.dim) as f64 * reps as f64 / secs / 1e9)
+    }
+
     /// Output buffers for one chunk in flight, reused across calls (new
     /// buffers would be zero-filled by wgpu before their first use).
     fn take_slots(&self, bytes: u64) -> [Slot; 2] {
@@ -778,8 +1028,7 @@ impl Gpu {
         if u32::try_from(n).is_err() || u32::try_from(m).is_err() {
             return Err(GpuError::TooLarge("more than 2^32 rows"));
         }
-        let t = self.inner.tiles;
-        let bm = t.bm as usize;
+        let bm = self.granule();
         // Rows per chunk: whole tiles, about CHUNK_BYTES of output (within
         // one binding), and `rows · 2n` within u32 for the condensed index
         // arithmetic in the shader.
@@ -864,11 +1113,8 @@ impl Gpu {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
                 pass.set_pipeline(&pipeline);
                 pass.set_bind_group(0, &binds[c % 2], &[]);
-                pass.dispatch_workgroups(
-                    n.div_ceil(t.bn as usize) as u32,
-                    (r1 - r0).div_ceil(bm) as u32,
-                    1,
-                );
+                let (gx, gy) = self.grid(k, n, r1 - r0);
+                pass.dispatch_workgroups(gx, gy, 1);
             }
             enc.copy_buffer_to_buffer(&slot.out, 0, &slot.staging, 0, (len * 4) as u64);
             inner.queue.submit(Some(enc.finish()))
@@ -937,6 +1183,121 @@ impl Gpu {
         dst: &mut [u32],
     ) -> Result<(), GpuError> {
         self.read(staging, index, bytemuck::cast_slice_mut(dst))
+    }
+}
+
+/// Tile shapes [`Gpu::autotune`] tries.
+const TUNING_CANDIDATES: [Tiles; 9] = [
+    Tiles {
+        bm: 128,
+        bn: 64,
+        bk: 8,
+        tm: 8,
+        tn: 4,
+    },
+    Tiles {
+        bm: 128,
+        bn: 32,
+        bk: 8,
+        tm: 8,
+        tn: 4,
+    },
+    Tiles {
+        bm: 128,
+        bn: 128,
+        bk: 8,
+        tm: 8,
+        tn: 4,
+    },
+    Tiles {
+        bm: 64,
+        bn: 64,
+        bk: 8,
+        tm: 4,
+        tn: 4,
+    },
+    Tiles {
+        bm: 64,
+        bn: 32,
+        bk: 8,
+        tm: 4,
+        tn: 4,
+    },
+    Tiles {
+        bm: 128,
+        bn: 64,
+        bk: 16,
+        tm: 8,
+        tn: 4,
+    },
+    Tiles {
+        bm: 256,
+        bn: 64,
+        bk: 8,
+        tm: 8,
+        tn: 4,
+    },
+    Tiles {
+        bm: 128,
+        bn: 128,
+        bk: 8,
+        tm: 8,
+        tn: 8,
+    },
+    Tiles {
+        bm: 64,
+        bn: 128,
+        bk: 8,
+        tm: 4,
+        tn: 8,
+    },
+];
+
+/// Tile shapes chosen by [`Gpu::autotune`], one `key<TAB>bm,bn,bk,tm,tn`
+/// line per adapter, in `$SIMILARITY_GPU_CACHE` or the user's cache
+/// directory.
+mod tuning_cache {
+    use super::Tiles;
+    use std::path::PathBuf;
+
+    fn path() -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("SIMILARITY_GPU_CACHE") {
+            return Some(PathBuf::from(p));
+        }
+        let dir = if cfg!(target_os = "macos") {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Caches"))
+        } else if cfg!(windows) {
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        } else {
+            std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        }?;
+        Some(dir.join("similarity").join("gpu_tiles.tsv"))
+    }
+
+    pub(super) fn load(key: &str) -> Option<Tiles> {
+        let text = std::fs::read_to_string(path()?).ok()?;
+        text.lines()
+            .filter_map(|l| l.split_once('\t'))
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| Tiles::parse(v))
+    }
+
+    /// Best effort: a cache that cannot be written only costs re-tuning.
+    pub(super) fn store(key: &str, t: Tiles) {
+        let Some(path) = path() else { return };
+        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut text: String = old
+            .lines()
+            .filter(|l| l.split_once('\t').is_none_or(|(k, _)| k != key))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        text += &format!("{key}\t{},{},{},{},{}\n", t.bm, t.bn, t.bk, t.tm, t.tn);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&path, text);
     }
 }
 
@@ -1143,6 +1504,31 @@ mod tests {
         assert_eq!(idx, [450, 0, 1, 2]);
         let hits = g.top_k(&[1.0, 0.0], &gl, 3, Metric::Euclidean).unwrap();
         assert_eq!(hits.iter().map(|h| h.index).collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn every_tuning_candidate_matches_cpu() {
+        let Some(g) = gpu() else { return };
+        let (a, b) = (data(300, 37, 1), data(260, 37, 2));
+        let (ga, gb) = (g.upload(&a).unwrap(), g.upload(&b).unwrap());
+        for t in TUNING_CANDIDATES.iter().copied().filter(|&t| g.fits(t)) {
+            *g.inner.tiles.write().unwrap() = t;
+            for metric in [Metric::Dot, Metric::SquaredEuclidean] {
+                let want = batch::cdist(&a, &b, metric).unwrap();
+                let got = g.cdist(&ga, &gb, metric).unwrap();
+                for (x, y) in got.data.iter().zip(&want.data) {
+                    assert!(close(*x, *y, 1e-4), "{t:?} {metric:?}: gpu {x} cpu {y}");
+                }
+                let want = batch::pdist(&a, metric).unwrap();
+                let got = g.pdist(&ga, metric).unwrap();
+                for (x, y) in got.iter().zip(&want) {
+                    assert!(
+                        close(*x, *y, 1e-4),
+                        "{t:?} {metric:?} pdist: gpu {x} cpu {y}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
