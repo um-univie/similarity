@@ -3,6 +3,7 @@ name = "gemm-compare"
 version = "0.1.0"
 edition = "2021"
 publish = false
+default-run = "gemm-compare"
 description = "Compares similarity's all-pairs kernels with faer, gemm and matrixmultiply"
 
 [dependencies]

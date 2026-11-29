@@ -15,6 +15,10 @@ All notable changes to this project are documented here. The format follows
   chunks. On an M1 Max: up to 5.3 TFLOP/s effective for `pdist` (dot) and
   3 TFLOP/s for Euclidean, 1.5–2× Accelerate and 6× the CPU Euclidean
   kernel for vectors of 768+ dimensions.
+- `Gpu::top_k_many` / `Gpu::top_k`: nearest neighbours with the scores
+  reduced on the GPU (radix select per query, ties to the lower index like
+  the CPU), so only `k` hits per query are copied back. 1.6–16× the CPU
+  `batch::top_k_many` on an M1 Max for libraries of 100k–1M vectors.
 
 ## [0.3.1] - 2026-11-27
 

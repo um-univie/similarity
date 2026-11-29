@@ -18,8 +18,56 @@ fn median(mut f: impl FnMut()) -> f64 {
     t[1]
 }
 
+fn top_k(gpu: &Gpu) {
+    println!("**top_k_many, k = 10, queries per second**\n");
+    println!("| library | queries | d | metric | GPU | CPU | speed-up |");
+    println!("|---|---|---|---|---|---|---|");
+    for (n, m) in [
+        (100_000usize, 1000usize),
+        (100_000, 10_000),
+        (1_000_000, 1000),
+    ] {
+        for d in [128usize, 768] {
+            let gen = |rows: usize, seed: usize| -> Vec<f32> {
+                (0..rows * d)
+                    .map(|i| (((i + seed) * 2654435761) % 1000) as f32 / 1000.0 - 0.5)
+                    .collect()
+            };
+            let (lf, qf) = (gen(n, 1), gen(m, 7));
+            let lib = batch::rows_from_flat(&lf, d).unwrap();
+            let q = batch::rows_from_flat(&qf, d).unwrap();
+            let (gl, gq) = (gpu.upload(&lib).unwrap(), gpu.upload(&q).unwrap());
+            for metric in [Metric::Cosine, Metric::Euclidean] {
+                let g = median(|| {
+                    gpu.top_k_many(&gq, &gl, 10, metric).unwrap();
+                });
+                // The CPU path materialises m × n scores; skip it when that
+                // would exceed ~16 GB.
+                let c = if m * n <= 4_000_000_000 {
+                    median(|| {
+                        batch::top_k_many(&q, &lib, 10, metric).unwrap();
+                    })
+                } else {
+                    f64::NAN
+                };
+                println!(
+                    "| {n} | {m} | {d} | {metric:?} | {:.0} | {:.0} | {:.1}× |",
+                    m as f64 / g,
+                    m as f64 / c,
+                    c / g
+                );
+            }
+        }
+    }
+}
+
 fn main() {
     let gpu = Gpu::new().expect("no GPU");
+    if std::env::args().nth(1).as_deref() == Some("topk") {
+        println!("GPU: {}\n", gpu.name());
+        top_k(&gpu);
+        return;
+    }
     println!(
         "GPU: {}, CPU backend: `{}`\n",
         gpu.name(),

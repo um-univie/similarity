@@ -23,6 +23,9 @@
 //! # Ok::<(), similarity::gpu::GpuError>(())
 //! ```
 //!
+//! [`Gpu::top_k_many`] keeps the scores on the GPU and copies back only the
+//! `k` best hits per query, which is the fast path for library search.
+//!
 //! Supported metrics: [`Metric::Dot`], [`Metric::Cosine`],
 //! [`Metric::CosineDistance`], [`Metric::SquaredEuclidean`] and
 //! [`Metric::Euclidean`]. Results match the CPU functions in
@@ -41,7 +44,7 @@
 
 mod shader;
 
-use crate::batch::{BatchError, DistanceMatrix, Metric};
+use crate::batch::{BatchError, DistanceMatrix, Metric, Neighbor};
 use shader::{Epilogue, Layout, Op, Tiles};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -106,6 +109,10 @@ struct Inner {
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: Mutex<HashMap<Kernel, wgpu::ComputePipeline>>,
     slots: Mutex<Option<[Slot; 2]>>,
+    select_layout: wgpu::BindGroupLayout,
+    select_pipeline_layout: wgpu::PipelineLayout,
+    /// Top-k selection, keyed by "larger is better".
+    select_pipelines: Mutex<HashMap<bool, wgpu::ComputePipeline>>,
 }
 
 /// A GPU device with compiled kernels. Cheap to clone (shared handle).
@@ -245,6 +252,32 @@ impl Gpu {
             bind_group_layouts: &[Some(&bind_layout)],
             ..Default::default()
         });
+        let uniform = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let select_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("select"),
+            entries: &[
+                storage(0, true),
+                storage(1, false),
+                storage(2, false),
+                storage(3, false),
+                uniform(4),
+            ],
+        });
+        let select_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("select"),
+                bind_group_layouts: &[Some(&select_layout)],
+                ..Default::default()
+            });
         Ok(Gpu {
             inner: Arc::new(Inner {
                 device,
@@ -256,6 +289,9 @@ impl Gpu {
                 pipeline_layout,
                 pipelines: Mutex::new(HashMap::new()),
                 slots: Mutex::new(None),
+                select_layout,
+                select_pipeline_layout,
+                select_pipelines: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -467,6 +503,246 @@ impl Gpu {
         )
     }
 
+    /// The `k` rows of `library` closest to each row of `queries`, best
+    /// first, like [`crate::batch::top_k_many`] ("closest" is largest for
+    /// similarities, smallest for distances; NaN scores are skipped; ties
+    /// go to the lower index).
+    ///
+    /// Scores never leave the GPU: each chunk of queries is scored and
+    /// reduced to its top `k` there, so only `k` hits per query are copied
+    /// back. This is much faster than [`Gpu::cdist`] followed by a CPU
+    /// selection when the library is large.
+    pub fn top_k_many(
+        &self,
+        queries: &GpuMatrix,
+        library: &GpuMatrix,
+        k: usize,
+        metric: Metric,
+    ) -> Result<Vec<Vec<Neighbor<f32>>>, GpuError> {
+        self.check_pair(queries, library)?;
+        if k == 0 {
+            return Err(BatchError::InvalidArgument("k must be > 0").into());
+        }
+        let (op, epi) = kernel_for(metric)?;
+        let (m, n) = (queries.rows, library.rows);
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        if n == 0 {
+            return Ok(vec![Vec::new(); m]);
+        }
+        let k = k.min(n);
+        if u32::try_from(n).is_err() || u32::try_from(m).is_err() || u32::try_from(m * k).is_err() {
+            return Err(GpuError::TooLarge("more than 2^32 rows or hits"));
+        }
+        let inner = &*self.inner;
+        let device = &inner.device;
+        let t = inner.tiles;
+        let bm = t.bm as usize;
+        let max_elems = (self.max_binding().min(CHUNK_BYTES) / 4) as usize;
+        // Whole tiles, about CHUNK_BYTES of scores, and at most 65535 rows
+        // (one selection workgroup per row).
+        let rows = ((max_elems / n).min(65535) / bm * bm)
+            .max(bm)
+            .min(m.div_ceil(bm) * bm);
+        if (rows * n * 4) as u64 > self.max_binding() {
+            return Err(GpuError::TooLarge(
+                "one tile row of scores exceeds the buffer limit",
+            ));
+        }
+        let scores_pipeline = self.pipeline(Kernel {
+            op,
+            epi,
+            layout: Layout::Full,
+        });
+        let select_pipeline = self.select_pipeline(metric.is_similarity());
+        let slots = self.take_slots((rows * n * 4) as u64);
+        let slot = &slots[0];
+        use wgpu::BufferUsages as U;
+        let buffer = |label, size: usize, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size.max(4) as u64,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let hits_bytes = rows * k * 4;
+        let idx = buffer("top_k_idx", hits_bytes, U::STORAGE | U::COPY_SRC);
+        let val = buffer("top_k_val", hits_bytes, U::STORAGE | U::COPY_SRC);
+        let cnt = buffer("top_k_cnt", rows * 4, U::STORAGE | U::COPY_SRC);
+        let staging = buffer(
+            "top_k_staging",
+            2 * hits_bytes + rows * 4,
+            U::MAP_READ | U::COPY_DST,
+        );
+        let select_params = buffer("select_params", 16, U::UNIFORM | U::COPY_DST);
+        let scores_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("all_pairs"),
+            layout: &inner.bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: queries.data.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: library.data.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: queries.inv_norms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: library.inv_norms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: slot.out.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: slot.params.as_entire_binding(),
+                },
+            ],
+        });
+        let select_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("select"),
+            layout: &inner.select_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: slot.out.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: idx.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: val.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: cnt.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: select_params.as_entire_binding(),
+                },
+            ],
+        });
+        let similarity = metric.is_similarity();
+        let mut result = Vec::with_capacity(m);
+        let mut status = Ok(());
+        for r0 in (0..m).step_by(rows) {
+            let r1 = (r0 + rows).min(m);
+            let nr = r1 - r0;
+            let params = Params {
+                m: m as u32,
+                n: n as u32,
+                kv4: queries.kv4,
+                row0: r0 as u32,
+                rows: nr as u32,
+                _pad: [0; 3],
+            };
+            inner
+                .queue
+                .write_buffer(&slot.params, 0, bytemuck::bytes_of(&params));
+            inner.queue.write_buffer(
+                &select_params,
+                0,
+                bytemuck::cast_slice(&[n as u32, k as u32, nr as u32, 0]),
+            );
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("top_k"),
+            });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(&scores_pipeline);
+                pass.set_bind_group(0, &scores_bind, &[]);
+                pass.dispatch_workgroups(
+                    n.div_ceil(t.bn as usize) as u32,
+                    nr.div_ceil(bm) as u32,
+                    1,
+                );
+                pass.set_pipeline(&select_pipeline);
+                pass.set_bind_group(0, &select_bind, &[]);
+                pass.dispatch_workgroups(nr as u32, 1, 1);
+            }
+            let hb = (nr * k * 4) as u64;
+            enc.copy_buffer_to_buffer(&idx, 0, &staging, 0, hb);
+            enc.copy_buffer_to_buffer(&val, 0, &staging, hb, hb);
+            enc.copy_buffer_to_buffer(&cnt, 0, &staging, 2 * hb, (nr * 4) as u64);
+            let index = inner.queue.submit(Some(enc.finish()));
+            let mut words = vec![0u32; 2 * nr * k + nr];
+            if let Err(e) = self.read_u32(&staging, index, &mut words) {
+                status = Err(e);
+                break;
+            }
+            let (ids, rest) = words.split_at(nr * k);
+            let (vals, counts) = rest.split_at(nr * k);
+            for r in 0..nr {
+                let c = (counts[r] as usize).min(k);
+                let mut hits: Vec<Neighbor<f32>> = (0..c)
+                    .map(|j| Neighbor {
+                        index: ids[r * k + j] as usize,
+                        score: f32::from_bits(vals[r * k + j]),
+                    })
+                    .collect();
+                hits.sort_by(|a, b| rank(similarity, a, b));
+                result.push(hits);
+            }
+        }
+        if status.is_err() {
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        *inner.slots.lock().unwrap_or_else(|e| e.into_inner()) = Some(slots);
+        status.map(|()| result)
+    }
+
+    /// [`Gpu::top_k_many`] for a single query.
+    pub fn top_k(
+        &self,
+        query: &[f32],
+        library: &GpuMatrix,
+        k: usize,
+        metric: Metric,
+    ) -> Result<Vec<Neighbor<f32>>, GpuError> {
+        let q = self.upload(&[query])?;
+        Ok(self
+            .top_k_many(&q, library, k, metric)?
+            .pop()
+            .unwrap_or_default())
+    }
+
+    fn select_pipeline(&self, similarity: bool) -> wgpu::ComputePipeline {
+        let mut cache = self
+            .inner
+            .select_pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .entry(similarity)
+            .or_insert_with(|| {
+                let device = &self.inner.device;
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("select"),
+                    source: wgpu::ShaderSource::Wgsl(shader::select(similarity).into()),
+                });
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("select"),
+                    layout: Some(&self.inner.select_pipeline_layout),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            })
+            .clone()
+    }
+
     /// Output buffers for one chunk in flight, reused across calls (new
     /// buffers would be zero-filled by wgpu before their first use).
     fn take_slots(&self, bytes: u64) -> [Slot; 2] {
@@ -652,6 +928,26 @@ impl Gpu {
         staging.unmap();
         Ok(())
     }
+
+    /// [`Gpu::read`] for `u32` data (copied bit for bit).
+    fn read_u32(
+        &self,
+        staging: &wgpu::Buffer,
+        index: wgpu::SubmissionIndex,
+        dst: &mut [u32],
+    ) -> Result<(), GpuError> {
+        self.read(staging, index, bytemuck::cast_slice_mut(dst))
+    }
+}
+
+/// Best-first order of hits: by score, then by index (like the CPU).
+fn rank(similarity: bool, a: &Neighbor<f32>, b: &Neighbor<f32>) -> core::cmp::Ordering {
+    let by_score = if similarity {
+        b.score.total_cmp(&a.score)
+    } else {
+        a.score.total_cmp(&b.score)
+    };
+    by_score.then(a.index.cmp(&b.index))
 }
 
 /// Output bytes computed per chunk (tiny in tests, so they cover several
@@ -787,6 +1083,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn top_k_matches_cpu() {
+        let Some(g) = gpu() else { return };
+        for (m, n, d, k) in [
+            (1, 1, 3, 1),
+            (7, 300, 17, 5),
+            (130, 1000, 33, 10),
+            (3, 50, 8, 80),
+        ] {
+            let mut q = data(m, d, 5);
+            let mut lib = data(n, d, 6);
+            q[0] = vec![0.0; d]; // NaN scores for cosine: no hits
+            if n > 2 {
+                lib[1] = lib[2].clone(); // ties
+                lib[n - 1] = vec![0.0; d];
+            }
+            let (gq, gl) = (g.upload(&q).unwrap(), g.upload(&lib).unwrap());
+            for metric in METRICS {
+                let want = batch::top_k_many(&q, &lib, k, metric).unwrap();
+                let got = g.top_k_many(&gq, &gl, k, metric).unwrap();
+                assert_eq!(got.len(), want.len());
+                for (r, (x, y)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(x.len(), y.len(), "{metric:?} {m}x{n}x{d} k={k} row {r}");
+                    for (a, b) in x.iter().zip(y) {
+                        // Scores agree up to rounding; near-ties may swap.
+                        assert!(
+                            close(a.score, b.score, 1e-4),
+                            "{metric:?} row {r}: {a:?} vs {b:?}"
+                        );
+                    }
+                    let mut xi: Vec<_> = x.iter().map(|h| h.index).collect();
+                    let mut yi: Vec<_> = y.iter().map(|h| h.index).collect();
+                    if metric == Metric::Dot || xi.len() < 3 {
+                        xi.sort_unstable();
+                        yi.sort_unstable();
+                        assert_eq!(xi, yi, "{metric:?} {m}x{n}x{d} k={k} row {r}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn top_k_breaks_ties_by_index() {
+        let Some(g) = gpu() else { return };
+        // 600 identical rows (> one 256-entry block) and a better one.
+        let mut lib = vec![vec![1.0_f32, 0.0]; 600];
+        lib[450] = vec![2.0, 0.0];
+        let gl = g.upload(&lib).unwrap();
+        let hits = g.top_k(&[1.0, 0.0], &gl, 4, Metric::Dot).unwrap();
+        let idx: Vec<_> = hits.iter().map(|h| h.index).collect();
+        assert_eq!(idx, [450, 0, 1, 2]);
+        let hits = g.top_k(&[1.0, 0.0], &gl, 3, Metric::Euclidean).unwrap();
+        assert_eq!(hits.iter().map(|h| h.index).collect::<Vec<_>>(), [0, 1, 2]);
     }
 
     #[test]

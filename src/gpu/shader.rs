@@ -286,3 +286,146 @@ fn main(
         bsz = bk * bn / 4,
     )
 }
+
+/// Per-row top-k selection over a chunk of scores (`rows × n`, row-major),
+/// one workgroup of 256 threads per row.
+///
+/// Scores are mapped to `u32` keys whose order is "best first" (ascending
+/// for distances, descending for similarities; NaN gets the largest key and
+/// is skipped). A radix select over the 4 key bytes finds the k-th
+/// smallest key `T` exactly, using a 256-bin histogram in workgroup memory
+/// per byte. Then every entry with a key below `T` is collected (in any
+/// order), followed by the entries equal to `T` in index order until `k`
+/// are found, so ties are broken by the lower index like on the CPU. The
+/// host sorts the k hits.
+pub(crate) fn select(similarity: bool) -> String {
+    let invert = if similarity { "k = ~k;" } else { "" };
+    format!(
+        r#"
+struct Q {{ n: u32, k: u32, rows: u32, _p: u32 }};
+
+@group(0) @binding(0) var<storage, read> S: array<f32>;
+@group(0) @binding(1) var<storage, read_write> IDX: array<u32>;
+@group(0) @binding(2) var<storage, read_write> VAL: array<f32>;
+@group(0) @binding(3) var<storage, read_write> CNT: array<u32>;
+@group(0) @binding(4) var<uniform> P: Q;
+
+const WG: u32 = 256u;
+const NAN_KEY: u32 = 0xffffffffu;
+
+var<workgroup> hist: array<atomic<u32>, 256>;
+var<workgroup> nans: atomic<u32>;
+var<workgroup> fill: atomic<u32>;
+var<workgroup> sel: vec4<u32>;   // prefix, mask, ties still needed, hits
+var<workgroup> scan: array<u32, 256>;
+
+fn key_of(x: f32) -> u32 {{
+    var u = bitcast<u32>(x);
+    // NaN check on the bits: comparisons with NaN may be optimised away.
+    if ((u & 0x7fffffffu) > 0x7f800000u) {{ return NAN_KEY; }}
+    if ((u & 0x7fffffffu) == 0u) {{ u = 0u; }}   // -0 == +0
+    var k = select(u ^ 0x80000000u, ~u, (u & 0x80000000u) != 0u);
+    {invert}
+    return k;
+}}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {{
+    let row = wg.x;
+    let base = row * P.n;
+    var prefix = 0u;
+    var mask = 0u;
+    var need = 0u;
+    var hits = 0u;
+
+    for (var d = 0u; d < 4u; d++) {{
+        let shift = 24u - 8u * d;
+        atomicStore(&hist[tid], 0u);
+        if (tid == 0u) {{ atomicStore(&nans, 0u); }}
+        workgroupBarrier();
+        for (var i = tid; i < P.n; i += WG) {{
+            let key = key_of(S[base + i]);
+            if (key == NAN_KEY) {{
+                if (d == 0u) {{ atomicAdd(&nans, 1u); }}
+            }} else if ((key & mask) == prefix) {{
+                atomicAdd(&hist[(key >> shift) & 255u], 1u);
+            }}
+        }}
+        workgroupBarrier();
+        if (tid == 0u) {{
+            if (d == 0u) {{
+                hits = min(P.k, P.n - atomicLoad(&nans));
+                need = hits;
+            }}
+            if (need > 0u) {{
+                var cum = 0u;
+                var b = 0u;
+                loop {{
+                    let h = atomicLoad(&hist[b]);
+                    if (cum + h >= need || b == 255u) {{ break; }}
+                    cum += h;
+                    b += 1u;
+                }}
+                need -= cum;
+                prefix |= b << shift;
+                mask |= 255u << shift;
+            }}
+            sel = vec4<u32>(prefix, mask, need, hits);
+        }}
+        let s = workgroupUniformLoad(&sel);
+        prefix = s.x;
+        mask = s.y;
+        need = s.z;
+        hits = s.w;
+    }}
+
+    if (hits == 0u) {{
+        if (tid == 0u) {{ CNT[row] = 0u; }}
+        return;
+    }}
+    let t = prefix;
+    let less = hits - need;
+    let out = row * P.k;
+
+    if (tid == 0u) {{ atomicStore(&fill, 0u); }}
+    workgroupBarrier();
+    for (var i = tid; i < P.n; i += WG) {{
+        let v = S[base + i];
+        if (key_of(v) < t) {{
+            let slot = atomicAdd(&fill, 1u);
+            IDX[out + slot] = i;
+            VAL[out + slot] = v;
+        }}
+    }}
+
+    // Ties at the threshold, in index order: a prefix sum over each block
+    // of 256 entries numbers them.
+    var got = 0u;
+    for (var start = 0u; start < P.n; start += WG) {{
+        if (got >= need) {{ break; }}
+        let i = start + tid;
+        let v = S[base + min(i, P.n - 1u)];
+        let tie = i < P.n && key_of(v) == t;
+        scan[tid] = select(0u, 1u, tie);
+        workgroupBarrier();
+        for (var off = 1u; off < WG; off <<= 1u) {{
+            let x = select(0u, scan[tid - min(off, tid)], tid >= off);
+            workgroupBarrier();
+            scan[tid] += x;
+            workgroupBarrier();
+        }}
+        let rank = got + scan[tid] - 1u;
+        if (tie && rank < need) {{
+            IDX[out + less + rank] = i;
+            VAL[out + less + rank] = v;
+        }}
+        got += workgroupUniformLoad(&scan[WG - 1u]);
+    }}
+    if (tid == 0u) {{ CNT[row] = hits; }}
+}}
+"#
+    )
+}

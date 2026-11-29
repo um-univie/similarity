@@ -154,12 +154,15 @@ let lib = gpu.upload(&library)?;             // stays on the GPU between calls
 let q = gpu.upload(&queries)?;
 let sims = gpu.cdist(&q, &lib, Metric::Cosine)?;
 let dists = gpu.pdist(&lib, Metric::Euclidean)?;  // condensed, like batch::pdist
+let hits = gpu.top_k_many(&q, &lib, 10, Metric::Cosine)?; // only k hits per query leave the GPU
 ```
 
 f32 only; dot, cosine, cosine distance, Euclidean and squared Euclidean.
 On an M1 Max, `pdist` of 8000 vectors (d = 768) runs at about 4.8 TFLOP/s
 for dot/cosine and 2.9 for Euclidean (Accelerate: 2.8, CPU SIMD Euclidean:
-0.45), including copying the results back.
+0.45), including copying the results back. `top_k_many` against a library of
+1M vectors (d = 128, k = 10) answers ~4900 cosine queries per second, 16× the
+CPU path.
 
 ### Sparse vectors
 
