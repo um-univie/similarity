@@ -63,7 +63,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
       - run: cargo run --example gpu_info --features gpu
-      - run: cargo test --features gpu --lib -- gpu::tests
+      # One test at a time: lavapipe occasionally segfaulted with several
+      # devices created in parallel.
+      - run: cargo test --features gpu --lib -- gpu::tests --test-threads=1
         env:
           SIMILARITY_GPU_REQUIRED: 1
 
