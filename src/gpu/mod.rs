@@ -1115,12 +1115,16 @@ mod tests {
                             "{metric:?} row {r}: {a:?} vs {b:?}"
                         );
                     }
-                    let mut xi: Vec<_> = x.iter().map(|h| h.index).collect();
-                    let mut yi: Vec<_> = y.iter().map(|h| h.index).collect();
-                    if metric == Metric::Dot || xi.len() < 3 {
-                        xi.sort_unstable();
-                        yi.sort_unstable();
-                        assert_eq!(xi, yi, "{metric:?} {m}x{n}x{d} k={k} row {r}");
+                    // Each hit's index really has the reported score. Which
+                    // of several (nearly) tied rows is chosen can differ from
+                    // the CPU by one rounding step, so the index sets are
+                    // not compared directly.
+                    for h in x {
+                        let cpu = metric.eval(&q[r], &lib[h.index]).unwrap();
+                        assert!(
+                            close(h.score, cpu, 1e-4),
+                            "{metric:?} row {r}: hit {h:?}, CPU score {cpu}"
+                        );
                     }
                 }
             }
