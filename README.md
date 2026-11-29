@@ -144,6 +144,23 @@ let dm   = pairwise(&db[..1000], Metric::Euclidean)?;
 println!("{}", dm.get(3, 7));
 ```
 
+### GPU (optional `gpu` feature)
+
+```rust
+use similarity::{batch::Metric, gpu::Gpu};
+
+let gpu = Gpu::new()?;                       // Metal, Vulkan, DX12 or OpenGL via wgpu
+let lib = gpu.upload(&library)?;             // stays on the GPU between calls
+let q = gpu.upload(&queries)?;
+let sims = gpu.cdist(&q, &lib, Metric::Cosine)?;
+let dists = gpu.pdist(&lib, Metric::Euclidean)?;  // condensed, like batch::pdist
+```
+
+f32 only; dot, cosine, cosine distance, Euclidean and squared Euclidean.
+On an M1 Max, `pdist` of 8000 vectors (d = 768) runs at about 4.8 TFLOP/s
+for dot/cosine and 2.9 for Euclidean (Accelerate: 2.8, CPU SIMD Euclidean:
+0.45), including copying the results back.
+
 ### Sparse vectors
 
 ```rust
@@ -231,6 +248,7 @@ similarity = { version = "0.3", features = ["parallel", "fft", "accelerate", "av
 - **`parallel`**: Enables Rayon-based parallel processing for large datasets
 - **`fft`**: Enables FFT-based optimizations for cross-correlation and convolution
 - **`avx512`** (on by default): compiles AVX-512 kernels for x86-64, used at runtime when the CPU supports them. Other CPUs use AVX2 or scalar code.
+- **`gpu`**: GPU batch metrics (`similarity::gpu`) through [wgpu](https://wgpu.rs), which uses Metal, Vulkan, DX12 or OpenGL depending on the platform. f32 only.
 - **`accelerate`** (on by default): uses Apple's Accelerate framework for dense dot product and cosine matrices on macOS. Accelerate runs on several threads, so it is only used when `parallel` is also on; without `parallel` nothing starts threads. It has no effect on other platforms. `similarity::batch::dense_backend()` reports which backend is in use.
 
 Minimum supported Rust version: **1.89**.

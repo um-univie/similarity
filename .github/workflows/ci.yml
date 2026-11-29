@@ -53,6 +53,20 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - run: cargo bench --no-run --all-features
 
+  gpu:
+    # No GPU on the runners: the GPU tests run on lavapipe, Mesa's software
+    # Vulkan driver (correctness only).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - run: cargo run --example gpu_info --features gpu
+      - run: cargo test --features gpu --lib gpu::
+        env:
+          SIMILARITY_GPU_REQUIRED: 1
+
   python:
     name: python (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `gpu` feature: `similarity::gpu::Gpu` computes `cdist` and `pdist`
+  (dot, cosine, cosine distance, Euclidean, squared Euclidean, f32) on the
+  GPU through wgpu (Metal, Vulkan, DX12, OpenGL). Matrices are uploaded once
+  (`Gpu::upload`) and stay on the GPU. The kernel is generated WGSL with
+  register-blocked tiles; results are copied back in double-buffered
+  chunks. On an M1 Max: up to 5.3 TFLOP/s effective for `pdist` (dot) and
+  3 TFLOP/s for Euclidean, 1.5–2× Accelerate and 6× the CPU Euclidean
+  kernel for vectors of 768+ dimensions.
+
 ## [0.3.1] - 2026-11-27
 
 ### Added
