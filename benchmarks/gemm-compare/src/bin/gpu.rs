@@ -63,6 +63,35 @@ fn top_k(gpu: &Gpu) {
 
 fn main() {
     let gpu = Gpu::new().expect("no GPU");
+    if std::env::args().nth(1).as_deref() == Some("kernel") {
+        println!(
+            "GPU: {}\n\n**Kernel only (no readback), GFLOP/s, 2048 × 16384 outputs**\n",
+            gpu.name()
+        );
+        println!("| d | Dot | Sq. Euclidean |");
+        println!("|---|---|---|");
+        for d in [32usize, 128, 768, 2048, 4096] {
+            let gen = |rows: usize| -> Vec<f32> {
+                (0..rows * d)
+                    .map(|i| ((i * 2654435761) % 1000) as f32 / 1000.0 - 0.5)
+                    .collect()
+            };
+            let nb: usize = std::env::var("NB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(16384);
+            let (af, bf) = (gen(2048), gen(nb));
+            let a = gpu.upload(&batch::rows_from_flat(&af, d).unwrap()).unwrap();
+            let b = gpu.upload(&batch::rows_from_flat(&bf, d).unwrap()).unwrap();
+            let reps = (4096 / d as u32).clamp(2, 64);
+            let dot = gpu.kernel_gflops(&a, &b, Metric::Dot, reps).unwrap();
+            let sq = gpu
+                .kernel_gflops(&a, &b, Metric::SquaredEuclidean, reps)
+                .unwrap();
+            println!("| {d} | {dot:.0} | {sq:.0} |");
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("topk") {
         println!("GPU: {}\n", gpu.name());
         top_k(&gpu);

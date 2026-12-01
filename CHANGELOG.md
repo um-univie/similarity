@@ -19,6 +19,15 @@ All notable changes to this project are documented here. The format follows
   reduced on the GPU (radix select per query, ties to the lower index like
   the CPU), so only `k` hits per query are copied back. 1.6–16× the CPU
   `batch::top_k_many` on an M1 Max for libraries of 100k–1M vectors.
+- On GPUs with cooperative matrices (Apple `simdgroup_matrix`, through
+  wgpu's experimental feature; `SIMILARITY_GPU_COOP=0` turns it off), dot
+  products and cosine use a kernel built on 8 × 8 matrix operations:
+  1.6–2.4× the plain kernel on an M1 Max (`pdist` up to 7.7 TFLOP/s
+  effective, 3× Accelerate).
+- `Gpu::autotune` times candidate tile shapes of the plain kernel and
+  caches the fastest per adapter and driver; later `Gpu::new` calls use it
+  (`SIMILARITY_GPU_AUTOTUNE=1` tunes on first use). Uploaded matrices are
+  padded so that every tile shape works with them.
 
 ### Changed
 - Per-pair SIMD functions are much faster on short vectors. Lengths that
