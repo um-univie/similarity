@@ -50,6 +50,10 @@ gpu = ["dep:wgpu", "dep:pollster", "bytemuck/derive"]
 all-features = true
 
 [[example]]
+name = "gpu_check"
+required-features = ["gpu"]
+
+[[example]]
 name = "gpu_info"
 required-features = ["gpu"]
 
